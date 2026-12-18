@@ -30,7 +30,6 @@
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/ssl/error.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/bind.hpp>
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
@@ -147,9 +146,9 @@ class asio_connection
     friend class asio_client;
 
 public:
-    asio_connection(boost::asio::io_service& io_service)
+    asio_connection(boost::asio::io_context& io_context)
         : m_socket_lock()
-        , m_socket(io_service)
+        , m_socket(io_context)
         , m_ssl_stream()
         , m_cn_hostname()
         , m_is_reused(false)
@@ -423,7 +422,7 @@ private:
         auto& self = *pool;
         std::weak_ptr<asio_connection_pool> weak_pool = pool;
 
-        self.m_pool_epoch_timer.expires_from_now(boost::posix_time::seconds(30));
+        self.m_pool_epoch_timer.expires_after(std::chrono::seconds(30));
         self.m_pool_epoch_timer.async_wait([weak_pool](const boost::system::error_code& ec) {
             if (ec)
             {
@@ -461,7 +460,7 @@ private:
     std::mutex m_lock;
     std::map<std::string, connection_pool_stack<asio_connection>> m_connections;
     bool m_is_timer_running;
-    boost::asio::deadline_timer m_pool_epoch_timer;
+    boost::asio::steady_timer m_pool_epoch_timer;
 };
 
 class asio_client final : public _http_client_communicator
@@ -577,18 +576,17 @@ public:
 
             m_context->m_timer.start();
 
-            tcp::resolver::query query(utility::conversions::to_utf8string(proxy_host), to_string(proxy_port));
-
             auto client = std::static_pointer_cast<asio_client>(m_context->m_http_client);
-            client->m_resolver.async_resolve(query,
-                                             boost::bind(&ssl_proxy_tunnel::handle_resolve,
+            client->m_resolver.async_resolve(utility::conversions::to_utf8string(proxy_host), 
+                                             to_string(proxy_port),
+                                             std::bind(&ssl_proxy_tunnel::handle_resolve,
                                                          shared_from_this(),
                                                          boost::asio::placeholders::error,
                                                          boost::asio::placeholders::iterator));
         }
 
     private:
-        void handle_resolve(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
+        void handle_resolve(const boost::system::error_code& ec, tcp::resolver::results_type results)
         {
             if (ec)
             {
@@ -597,26 +595,27 @@ public:
             else
             {
                 m_context->m_timer.reset();
-                auto endpoint = *endpoints;
+                auto it = results.begin();
+                auto endpoint = it->endpoint();
                 m_context->m_connection->async_connect(endpoint,
-                                                       boost::bind(&ssl_proxy_tunnel::handle_tcp_connect,
+                                                       std::bind(&ssl_proxy_tunnel::handle_tcp_connect,
                                                                    shared_from_this(),
                                                                    boost::asio::placeholders::error,
-                                                                   ++endpoints));
+                                                                   ++it));
             }
         }
 
-        void handle_tcp_connect(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
+        void handle_tcp_connect(const boost::system::error_code& ec, tcp::resolver::results_type::iterator endpoints)
         {
             if (!ec)
             {
                 m_context->m_timer.reset();
                 m_context->m_connection->async_write(m_request,
-                                                     boost::bind(&ssl_proxy_tunnel::handle_write_request,
+                                                     std::bind(&ssl_proxy_tunnel::handle_write_request,
                                                                  shared_from_this(),
                                                                  boost::asio::placeholders::error));
             }
-            else if (endpoints == tcp::resolver::iterator())
+            else if (endpoints == tcp::resolver::results_type::iterator())
             {
                 m_context->report_error(
                     "Failed to connect to any resolved proxy endpoint", ec, httpclient_errorcode_context::connect);
@@ -638,7 +637,7 @@ public:
 
                 auto endpoint = *endpoints;
                 m_context->m_connection->async_connect(endpoint,
-                                                       boost::bind(&ssl_proxy_tunnel::handle_tcp_connect,
+                                                       std::bind(&ssl_proxy_tunnel::handle_tcp_connect,
                                                                    shared_from_this(),
                                                                    boost::asio::placeholders::error,
                                                                    ++endpoints));
@@ -652,7 +651,7 @@ public:
                 m_context->m_timer.reset();
                 m_context->m_connection->async_read_until(m_response,
                                                           CRLF + CRLF,
-                                                          boost::bind(&ssl_proxy_tunnel::handle_status_line,
+                                                          std::bind(&ssl_proxy_tunnel::handle_status_line,
                                                                       shared_from_this(),
                                                                       boost::asio::placeholders::error));
             }
@@ -880,10 +879,10 @@ public:
                 auto tcp_host = proxy_type == http_proxy_type::http ? proxy_host : host;
                 auto tcp_port = proxy_type == http_proxy_type::http ? proxy_port : port;
 
-                tcp::resolver::query query(tcp_host, to_string(tcp_port));
                 auto client = std::static_pointer_cast<asio_client>(ctx->m_http_client);
-                client->m_resolver.async_resolve(query,
-                                                 boost::bind(&asio_context::handle_resolve,
+                client->m_resolver.async_resolve(tcp_host,
+                                                 to_string(tcp_port),
+                                                 std::bind(&asio_context::handle_resolve,
                                                              ctx,
                                                              boost::asio::placeholders::error,
                                                              boost::asio::placeholders::iterator));
@@ -1000,7 +999,7 @@ private:
         request_context::report_error(errorcodeValue, message);
     }
 
-    void handle_connect(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
+    void handle_connect(const boost::system::error_code& ec, tcp::resolver::results_type::iterator endpoints)
     {
         m_timer.reset();
         if (!ec)
@@ -1012,7 +1011,7 @@ private:
         {
             report_error("Request canceled by user.", ec, httpclient_errorcode_context::connect);
         }
-        else if (endpoints == tcp::resolver::iterator())
+        else if (endpoints == tcp::resolver::results_type::iterator())
         {
             report_error("Failed to connect to any resolved endpoint", ec, httpclient_errorcode_context::connect);
         }
@@ -1033,12 +1032,12 @@ private:
             auto endpoint = *endpoints;
             m_connection->async_connect(
                 endpoint,
-                boost::bind(
+                std::bind(
                     &asio_context::handle_connect, shared_from_this(), boost::asio::placeholders::error, ++endpoints));
         }
     }
 
-    void handle_resolve(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
+    void handle_resolve(const boost::system::error_code& ec, tcp::resolver::results_type results)
     {
         if (ec)
         {
@@ -1047,11 +1046,12 @@ private:
         else
         {
             m_timer.reset();
-            auto endpoint = *endpoints;
+            auto it = results.begin();
+            auto endpoint = it->endpoint();
             m_connection->async_connect(
                 endpoint,
-                boost::bind(
-                    &asio_context::handle_connect, shared_from_this(), boost::asio::placeholders::error, ++endpoints));
+                std::bind(
+                    &asio_context::handle_connect, shared_from_this(), boost::asio::placeholders::error, ++it));
         }
     }
 
@@ -1064,7 +1064,7 @@ private:
             m_connection->async_handshake(
                 boost::asio::ssl::stream_base::client,
                 m_http_client->client_config(),
-                boost::bind(&asio_context::handle_handshake, shared_from_this(), boost::asio::placeholders::error),
+                std::bind(&asio_context::handle_handshake, shared_from_this(), boost::asio::placeholders::error),
 
                 // Use a weak_ptr since the verify_callback is stored until the connection is
                 // destroyed. This avoids creating a circular reference since we pool connection
@@ -1082,7 +1082,7 @@ private:
         {
             m_connection->async_write(
                 m_body_buf,
-                boost::bind(&asio_context::handle_write_headers, shared_from_this(), boost::asio::placeholders::error));
+                std::bind(&asio_context::handle_write_headers, shared_from_this(), boost::asio::placeholders::error));
         }
     }
 
@@ -1092,7 +1092,7 @@ private:
         {
             m_connection->async_write(
                 m_body_buf,
-                boost::bind(&asio_context::handle_write_headers, shared_from_this(), boost::asio::placeholders::error));
+                std::bind(&asio_context::handle_write_headers, shared_from_this(), boost::asio::placeholders::error));
         }
         else
         {
@@ -1123,7 +1123,7 @@ private:
         }
 #endif // CPPREST_PLATFORM_ASIO_CERT_VERIFICATION_AVAILABLE
 
-        boost::asio::ssl::rfc2818_verification rfc2818(m_connection->cn_hostname());
+        boost::asio::ssl::host_name_verification rfc2818(m_connection->cn_hostname());
         return rfc2818(preverified, verifyCtx);
     }
 
@@ -1171,8 +1171,8 @@ private:
 
         const auto& chunkSize = m_http_client->client_config().chunksize();
         auto readbuf = _get_readbuffer();
-        uint8_t* buf = boost::asio::buffer_cast<uint8_t*>(
-            m_body_buf.prepare(chunkSize + http::details::chunked_encoding::additional_encoding_space));
+        uint8_t* buf = 
+           static_cast<uint8_t*>(m_body_buf.prepare(chunkSize + http::details::chunked_encoding::additional_encoding_space).data());
         const auto this_request = shared_from_this();
         readbuf.getn(buf + http::details::chunked_encoding::data_offset, chunkSize)
             .then([this_request, buf, chunkSize AND_CAPTURE_MEMBER_FUNCTION_POINTERS](pplx::task<size_t> op) {
@@ -1196,7 +1196,7 @@ private:
                 if (readSize != 0)
                 {
                     this_request->m_connection->async_write(this_request->m_body_buf,
-                                                            boost::bind(&asio_context::handle_write_chunked_body,
+                                                            std::bind(&asio_context::handle_write_chunked_body,
                                                                         this_request,
                                                                         boost::asio::placeholders::error));
                 }
@@ -1204,7 +1204,7 @@ private:
                 {
                     this_request->m_connection->async_write(
                         this_request->m_body_buf,
-                        boost::bind(&asio_context::handle_write_body, this_request, boost::asio::placeholders::error));
+                        std::bind(&asio_context::handle_write_body, this_request, boost::asio::placeholders::error));
                 }
             });
     }
@@ -1236,7 +1236,7 @@ private:
         const auto readSize = static_cast<size_t>(
             std::min(static_cast<uint64_t>(m_http_client->client_config().chunksize()), m_content_length - m_uploaded));
         auto readbuf = _get_readbuffer();
-        readbuf.getn(boost::asio::buffer_cast<uint8_t*>(m_body_buf.prepare(readSize)), readSize)
+        readbuf.getn(static_cast<uint8_t*>(m_body_buf.prepare(readSize).data()), readSize)
             .then([this_request AND_CAPTURE_MEMBER_FUNCTION_POINTERS](pplx::task<size_t> op) {
                 try
                 {
@@ -1250,7 +1250,7 @@ private:
                     this_request->m_uploaded += static_cast<uint64_t>(actualReadSize);
                     this_request->m_body_buf.commit(actualReadSize);
                     this_request->m_connection->async_write(this_request->m_body_buf,
-                                                            boost::bind(&asio_context::handle_write_large_body,
+                                                            std::bind(&asio_context::handle_write_large_body,
                                                                         this_request,
                                                                         boost::asio::placeholders::error));
                 }
@@ -1285,7 +1285,7 @@ private:
             m_connection->async_read_until(
                 m_body_buf,
                 CRLF + CRLF,
-                boost::bind(&asio_context::handle_status_line, shared_from_this(), boost::asio::placeholders::error));
+                std::bind(&asio_context::handle_status_line, shared_from_this(), boost::asio::placeholders::error));
         }
         else
         {
@@ -1488,14 +1488,14 @@ private:
                 async_read_until_buffersize(
                     static_cast<size_t>(
                         std::min(m_content_length, static_cast<uint64_t>(m_http_client->client_config().chunksize()))),
-                    boost::bind(
+                    std::bind(
                         &asio_context::handle_read_content, shared_from_this(), boost::asio::placeholders::error));
             }
             else
             {
                 m_connection->async_read_until(m_body_buf,
                                                CRLF,
-                                               boost::bind(&asio_context::handle_chunk_header,
+                                               std::bind(&asio_context::handle_chunk_header,
                                                            shared_from_this(),
                                                            boost::asio::placeholders::error));
             }
@@ -1540,7 +1540,7 @@ private:
             {
                 async_read_until_buffersize(
                     octets + CRLF.size(),
-                    boost::bind(
+                    std::bind(
                         &asio_context::handle_chunk, shared_from_this(), boost::asio::placeholders::error, octets));
             }
         }
@@ -1628,7 +1628,7 @@ private:
                     std::vector<uint8_t> decompressed;
 
                     bool boo =
-                        decompress(boost::asio::buffer_cast<const uint8_t*>(m_body_buf.data()), to_read, decompressed);
+                        decompress(static_cast<const uint8_t*>(boost::asio::buffer_sequence_begin(m_body_buf.data())->data()), to_read, decompressed);
                     if (!boo)
                     {
                         report_exception(std::runtime_error("Failed to decompress the response body"));
@@ -1642,7 +1642,7 @@ private:
                         m_body_buf.consume(to_read + CRLF.size()); // consume crlf
                         m_connection->async_read_until(m_body_buf,
                                                        CRLF,
-                                                       boost::bind(&asio_context::handle_chunk_header,
+                                                       std::bind(&asio_context::handle_chunk_header,
                                                                    this_request,
                                                                    boost::asio::placeholders::error));
                     }
@@ -1662,7 +1662,7 @@ private:
                                     this_request->m_connection->async_read_until(
                                         this_request->m_body_buf,
                                         CRLF,
-                                        boost::bind(&asio_context::handle_chunk_header,
+                                        std::bind(&asio_context::handle_chunk_header,
                                                     this_request,
                                                     boost::asio::placeholders::error));
                                 }
@@ -1676,7 +1676,7 @@ private:
                 }
                 else
                 {
-                    writeBuffer.putn_nocopy(boost::asio::buffer_cast<const uint8_t*>(m_body_buf.data()), to_read)
+                    writeBuffer.putn_nocopy(static_cast<const uint8_t*>(boost::asio::buffer_sequence_begin(m_body_buf.data())->data()), to_read)
                         .then([this_request, to_read AND_CAPTURE_MEMBER_FUNCTION_POINTERS](pplx::task<size_t> op) {
                             try
                             {
@@ -1690,7 +1690,7 @@ private:
                             this_request->m_body_buf.consume(to_read + CRLF.size()); // consume crlf
                             this_request->m_connection->async_read_until(this_request->m_body_buf,
                                                                          CRLF,
-                                                                         boost::bind(&asio_context::handle_chunk_header,
+                                                                         std::bind(&asio_context::handle_chunk_header,
                                                                                      this_request,
                                                                                      boost::asio::placeholders::error));
                         });
@@ -1748,7 +1748,7 @@ private:
                 std::vector<uint8_t> decompressed;
 
                 bool boo =
-                    decompress(boost::asio::buffer_cast<const uint8_t*>(m_body_buf.data()), read_size, decompressed);
+                    decompress(static_cast<const uint8_t*>(boost::asio::buffer_sequence_begin(m_body_buf.data())->data()), read_size, decompressed);
                 if (!boo)
                 {
                     this_request->report_exception(std::runtime_error("Failed to decompress the response body"));
@@ -1767,7 +1767,7 @@ private:
                             static_cast<size_t>(std::min(
                                 static_cast<uint64_t>(this_request->m_http_client->client_config().chunksize()),
                                 this_request->m_content_length - this_request->m_downloaded)),
-                            boost::bind(
+                            std::bind(
                                 &asio_context::handle_read_content, this_request, boost::asio::placeholders::error));
                     }
                     catch (...)
@@ -1796,7 +1796,7 @@ private:
                                     static_cast<size_t>(std::min(
                                         static_cast<uint64_t>(this_request->m_http_client->client_config().chunksize()),
                                         this_request->m_content_length - this_request->m_downloaded)),
-                                    boost::bind(&asio_context::handle_read_content,
+                                    std::bind(&asio_context::handle_read_content,
                                                 this_request,
                                                 boost::asio::placeholders::error));
                             }
@@ -1810,7 +1810,7 @@ private:
             }
             else
             {
-                writeBuffer.putn_nocopy(boost::asio::buffer_cast<const uint8_t*>(m_body_buf.data()), read_size)
+                writeBuffer.putn_nocopy(static_cast<const uint8_t*>(boost::asio::buffer_sequence_begin(m_body_buf.data())->data()), read_size)
                     .then([this_request AND_CAPTURE_MEMBER_FUNCTION_POINTERS](pplx::task<size_t> op) {
                         size_t writtenSize = 0;
                         try
@@ -1822,7 +1822,7 @@ private:
                                 static_cast<size_t>(std::min(
                                     static_cast<uint64_t>(this_request->m_http_client->client_config().chunksize()),
                                     this_request->m_content_length - this_request->m_downloaded)),
-                                boost::bind(&asio_context::handle_read_content,
+                                std::bind(&asio_context::handle_read_content,
                                             this_request,
                                             boost::asio::placeholders::error));
                         }
@@ -1841,7 +1841,7 @@ private:
         }
     }
 
-    // Simple timer class wrapping Boost deadline timer.
+    // Simple timer class wrapping Boost steady timer.
     // Closes the connection when timer fires.
     class timeout_timer
     {
@@ -1859,7 +1859,7 @@ private:
             assert(!m_ctx.expired());
             m_state = started;
 
-            m_timer.expires_from_now(m_duration);
+            m_timer.expires_after(m_duration);
             auto ctx = m_ctx;
             m_timer.async_wait([ctx AND_CAPTURE_MEMBER_FUNCTION_POINTERS](const boost::system::error_code& ec) {
                 handle_timeout(ec, ctx);
@@ -1870,7 +1870,7 @@ private:
         {
             assert(m_state == started || m_state == timedout);
             assert(!m_ctx.expired());
-            if (m_timer.expires_from_now(m_duration) > 0)
+            if (m_timer.expires_after(m_duration) > 0)
             {
                 // The existing handler was canceled so schedule a new one.
                 assert(m_state == started);
@@ -1914,11 +1914,7 @@ private:
             timedout
         };
 
-#if (defined(ANDROID) || defined(__ANDROID__)) && !defined(_LIBCPP_VERSION)
-        boost::chrono::microseconds m_duration;
-#else
         std::chrono::microseconds m_duration;
-#endif
         std::atomic<timer_state> m_state;
         std::weak_ptr<asio_context> m_ctx;
         boost::asio::steady_timer m_timer;

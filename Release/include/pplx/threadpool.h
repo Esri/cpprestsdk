@@ -66,18 +66,18 @@ public:
     static void initialize_with_threads(size_t num_threads);
 
     template<typename T>
-    CASABLANCA_DEPRECATED("Use `.service().post(task)` directly.")
+    CASABLANCA_DEPRECATED("Use `boost::asio::post(.service(), task)` directly.")
     void schedule(T task)
     {
-        service().post(task);
+        boost::asio::post(service(), task);
     }
 
-    boost::asio::io_service& service() { return m_service; }
+    boost::asio::io_context& service() { return m_service; }
 
 protected:
     threadpool(size_t num_threads) : m_service(static_cast<int>(num_threads)) {}
 
-    boost::asio::io_service m_service;
+    boost::asio::io_context m_service;
 };
 
 } // namespace crossplat
